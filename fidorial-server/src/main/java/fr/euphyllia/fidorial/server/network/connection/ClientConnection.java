@@ -144,6 +144,7 @@ public final class ClientConnection extends SimpleChannelInboundHandler<ByteBuf>
             .build();
 
     private final FidorialServer server;
+    private final boolean outboundLimited;
     private final ProtocolMap protocol;
 
     private @Nullable ChannelHandlerContext ctx;
@@ -200,6 +201,7 @@ public final class ClientConnection extends SimpleChannelInboundHandler<ByteBuf>
         this.protocol = server.network().protocolMap();
         this.state = ConnectionState.HANDSHAKE;
         this.listener = new HandshakePacketHandler(this);
+        this.outboundLimited = server.config().network().outboundLimit().enabled();
     }
 
     @Override
@@ -467,6 +469,11 @@ public final class ClientConnection extends SimpleChannelInboundHandler<ByteBuf>
             if (!bypassRejection) {
                 return null;
             }
+        }
+
+        if (outboundLimited && !context().channel().isWritable()) {
+            close();
+            return null;
         }
 
         final ByteBuf out = context().alloc().buffer();

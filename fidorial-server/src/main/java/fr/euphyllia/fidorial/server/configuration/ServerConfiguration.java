@@ -65,10 +65,11 @@ public record ServerConfiguration(
             boolean acceptsTransfers,
             ProxyForwarding proxy,
             ProxyProtocol proxyProtocol
+            OutboundLimit outboundLimit
     ) {
         static final Network DEFAULTS = new Network(
                 25565, true, false, 60, 256, PacketCodecs.DEFAULT_COMPRESSION_LEVEL, false, true, true, false,
-                new ProxyForwarding.None(), ProxyProtocol.DEFAULTS);
+                new ProxyForwarding.None(), ProxyProtocol.DEFAULTS, OutboundLimit.DEFAULTS);
 
         private static final Codec<Integer> COMPRESSION_LEVEL = Codec.INT.validate(CommonCodecs.check(
                 PacketCodecs::isCompressionLevel, level -> "Not a compression level: " + level + " (-1 to 9)"));
@@ -106,6 +107,9 @@ public record ServerConfiguration(
                         The PROXY protocol of HAProxy, which load balancers and anti-DDoS services in front of the
                         server (HAProxy, nginx, Traefik, TCPShield...) use to tell it the real address of each client.
                         Independent from 'proxy': a Velocity proxy may sit behind one of them"""))
+                .field("outbound-limit", Network::outboundLimit, commented(OutboundLimit.CODEC, """
+                        A cap on the data waiting to be sent to each player, so that a client that reads
+                        too slowly, or stops reading on purpose, cannot fill the memory of the server""")
                 .build();
     }
 
@@ -153,6 +157,32 @@ public record ServerConfiguration(
                 }
             }
             return false;
+        }
+    }
+
+    /**
+     * The most data that may wait to be sent to one connection, so that a client that reads too slowly,
+     * or stops reading on purpose, cannot fill the memory of the server.
+     *
+     * @param enabled             whether a connection over the limit is closed
+     * @param maxPendingMegabytes the most data, in megabytes, that may wait to be sent to one connection
+     */
+    public record OutboundLimit(boolean enabled, int maxPendingMegabytes) {
+
+        static final OutboundLimit DEFAULTS = new OutboundLimit(false, 16);
+
+        static final Codec<OutboundLimit> CODEC = configRecord(OutboundLimit.class, DEFAULTS)
+                .field("enabled", OutboundLimit::enabled, commented(Codec.BOOL,
+                        "Whether a connection with more than max-pending-megabytes waiting to be sent is closed"))
+                .field("max-pending-megabytes", OutboundLimit::maxPendingMegabytes, commented(Codec.intRange(1, 1024), """
+                        The most data, in megabytes, that may wait to be sent to one player. Joining sends many
+                        chunks at once: raise it if players with a slow connection are kicked while joining"""))
+                .build();
+        /**
+         * {@return the limit in bytes}, the high water mark of the write buffer of each connection
+         */
+        public int maxPendingBytes() {
+            return maxPendingMegabytes << 20;
         }
     }
 

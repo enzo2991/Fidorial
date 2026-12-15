@@ -25,6 +25,7 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.channel.uring.IoUring;
 import io.netty.channel.uring.IoUringIoHandler;
 import io.netty.channel.uring.IoUringServerSocketChannel;
+import io.netty.channel.WriteBufferWaterMark;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.Future;
 import net.kyori.adventure.text.logger.slf4j.ComponentLogger;
@@ -205,6 +206,10 @@ public final class NettyServer {
                         initConnection(ch);
                     }
                 });
+        final ServerConfiguration.OutboundLimit outboundLimit = server.config().network().outboundLimit();
+        // the channel turns unwritable past the high mark: ClientConnection closes it then
+        final int max = outboundLimit.maxPendingBytes();
+        bootstrap.childOption(ChannelOption.WRITE_BUFFER_WATER_MARK, new WriteBufferWaterMark(max / 2, max));
         this.channel = bootstrap.bind(port).sync().channel();
     }
 
