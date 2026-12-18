@@ -8,12 +8,16 @@ import fr.euphyllia.fidorial.server.network.protocol.packet.clientbound.play.Cli
 import fr.euphyllia.fidorial.server.network.protocol.packet.clientbound.play.ClientboundEntityPositionSyncPacket;
 import fr.euphyllia.fidorial.server.network.protocol.packet.util.LocationPositionData;
 import fr.euphyllia.fidorial.server.network.protocol.packet.util.PositionData;
+import fr.euphyllia.fidorial.server.schedulers.RepeatingTask;
 import fr.euphyllia.fidorial.server.world.ServerWorld;
 import fr.euphyllia.fidorial.server.world.portal.PortalProgress;
 import fr.fidorial.entity.Entity;
 import fr.fidorial.entity.EntityType;
+import fr.fidorial.entity.TeleportCause;
 import fr.fidorial.entity.mob.Mob;
+import fr.fidorial.event.player.PlayerTeleportEvent;
 import fr.fidorial.math.Location;
+import fr.fidorial.scheduler.ScheduledTask;
 import fr.fidorial.world.ChunkPos;
 import fr.fidorial.world.World;
 import net.kyori.adventure.text.Component;
@@ -21,9 +25,13 @@ import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.logger.slf4j.ComponentLogger;
 import org.jspecify.annotations.Nullable;
 
+import java.util.Optional;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -44,6 +52,15 @@ public abstract class AbstractEntity implements Entity {
     private @Nullable PortalProgress portalProgress;
 
     private final EntityTaskQueue tasks = new EntityTaskQueue(this);
+    /**
+     * The repeating tasks of this entity: added by any thread, run by the thread owning the entity.
+     */
+    private final Queue<RepeatingTask> repeatingTasks = new ConcurrentLinkedQueue<>();
+    /**
+     * The tick of its region the repeating tasks of this entity last counted; only touched by the
+     * thread owning the entity.
+     */
+    private long repeatingTasksTick = Long.MIN_VALUE;
 
     protected AbstractEntity(final int entityId, final UUID uuid, final EntityType type, final Location location) {
         this.entityId = entityId;
@@ -120,6 +137,7 @@ public abstract class AbstractEntity implements Entity {
         if (removed.compareAndSet(false, true)) {
             onRemoved();
             tasks.retireAll();
+            retireRepeatingTasks();
         }
     }
 
@@ -159,7 +177,19 @@ public abstract class AbstractEntity implements Entity {
     }
 
     @Override
-    public CompletableFuture<Boolean> teleport(final Location location) {
+    public CompletableFuture<Boolean> teleport(final Location location, final TeleportCause cause) {
+        Preconditions.checkArgument(cause != null, "The cause of a teleport must not be null");
+        return relocate(location);
+    }
+
+    /**
+     * Teleports this entity without telling anyone why, for the server moving it by itself, as a block
+     * growing under its feet lifts it: no {@link PlayerTeleportEvent} is fired for a player.
+     *
+     * @param location the destination position and orientation
+     * @return a future completing with {@code true} if the entity was moved, {@code false} otherwise
+     */
+    public CompletableFuture<Boolean> relocate(final Location location) {
         if (isRemoved() || !(location.world() instanceof final ServerWorld target)) {
             return CompletableFuture.completedFuture(false);
         }
@@ -234,6 +264,46 @@ public abstract class AbstractEntity implements Entity {
         return portalCooldown;
     }
 
+    /**
+     * {@inheritDoc}
+     *
+     * <p>{@code 0} for an entity the server does not move, as long as its type does not override it.</p>
+     */
+    @Override
+    public double velocityX() {
+        return 0.0;
+    }
+
+    @Override
+    public double velocityY() {
+        return 0.0;
+    }
+
+    @Override
+    public double velocityZ() {
+        return 0.0;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>Ignored by an entity the server does not move, as long as its type does not override it.</p>
+     */
+    @Override
+    public void setVelocity(final double x, final double y, final double z) {
+        checkVelocity(x, y, z);
+    }
+
+    /**
+     * Checks a velocity given to an entity.
+     *
+     * @throws IllegalArgumentException if a component is not finite
+     */
+    protected static void checkVelocity(final double x, final double y, final double z) {
+        Preconditions.checkArgument(Double.isFinite(x) && Double.isFinite(y) && Double.isFinite(z),
+                "The velocity of an entity must be finite, got (%s, %s, %s)", x, y, z);
+    }
+
     @Override
     public final void setPortalCooldown(final int ticks) {
         Preconditions.checkArgument(ticks >= 0, "The portal cooldown of an entity must not be negative, got %s", ticks);
@@ -304,6 +374,46 @@ public abstract class AbstractEntity implements Entity {
     @Override
     public boolean executeDelayed(final Runnable task, final Runnable retired, final long delayTicks) {
         return tasks.executeDelayed(task, retired, delayTicks);
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The task counts the ticks of this entity down, on the region running the entity.</p>
+     */
+    @Override
+    public Optional<ScheduledTask> executeRepeating(final Consumer<ScheduledTask> task, final Runnable retired,
+                                                    final long delayTicks, final long periodTicks) {
+        final RepeatingTask repeating = new RepeatingTask(task, retired, delayTicks, periodTicks);
+        if (isRemoved()) {
+            return Optional.empty();
+        }
+        repeatingTasks.add(repeating);
+        if (isRemoved()) {
+            retireRepeatingTasks(); // removed while the task was being added
+        }
+        return Optional.of(repeating);
+    }
+
+    /**
+     * Counts the ticks of the repeating tasks of this entity down, running those due: once per tick
+     * of the region running this entity.
+     *
+     * @param currentTick the tick of that region
+     */
+    public final void tickRepeatingTasks(final long currentTick) {
+        if (repeatingTasks.isEmpty() || repeatingTasksTick == currentTick) {
+            return;
+        }
+        repeatingTasksTick = currentTick;
+        repeatingTasks.removeIf(task -> !task.tick());
+    }
+
+    private void retireRepeatingTasks() {
+        RepeatingTask next;
+        while ((next = repeatingTasks.poll()) != null) {
+            next.retire();
+        }
     }
 
     @Override

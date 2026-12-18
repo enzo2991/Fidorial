@@ -1,6 +1,7 @@
 package fr.fidorial.entity;
 
 import fr.fidorial.Server;
+import fr.fidorial.event.player.PlayerTeleportEvent;
 import fr.fidorial.math.Location;
 import fr.fidorial.scheduler.SchedulerSource;
 import fr.fidorial.world.ChunkPos;
@@ -99,14 +100,33 @@ public interface Entity extends HoverEventSource<HoverEvent.ShowEntity>, Sound.E
 
     /**
      * Teleports this entity to the given location, moving it to the {@linkplain Location#world() world of the
-     * location} when that is not its current {@linkplain #world() world}.
+     * location} when that is not its current {@linkplain #world() world}, as a plugin does: the same as
+     * {@link #teleport(Location, TeleportCause)} with {@link TeleportCause#PLUGIN}.
      *
      * @param location the destination position and orientation
      * @return a future completing with {@code true} if the teleport happened, {@code false} if it was
      * refused (for example because the entity has been {@linkplain #isRemoved() removed})
      * @since 0.1.0
      */
-    CompletableFuture<Boolean> teleport(Location location);
+    default CompletableFuture<Boolean> teleport(final Location location) {
+        return teleport(location, TeleportCause.PLUGIN);
+    }
+
+    /**
+     * Teleports this entity to the given location, moving it to the {@linkplain Location#world() world of the
+     * location} when that is not its current {@linkplain #world() world}.
+     *
+     * <p>A player is teleported only once a {@link PlayerTeleportEvent} was fired, which may refuse the
+     * teleport or change where it leads.</p>
+     *
+     * @param location the destination position and orientation
+     * @param cause    what teleports this entity
+     * @return a future completing with {@code true} if the teleport happened, {@code false} if it was
+     * refused (for example because the entity has been {@linkplain #isRemoved() removed}, or a listener
+     * cancelled the teleport of a player)
+     * @since 0.1.0
+     */
+    CompletableFuture<Boolean> teleport(Location location, TeleportCause cause);
 
     /**
      * Teleports this entity within its current world, keeping its orientation.
@@ -131,6 +151,47 @@ public interface Entity extends HoverEventSource<HoverEvent.ShowEntity>, Sound.E
     default CompletableFuture<Boolean> teleport(final Entity target) {
         return teleport(target.location());
     }
+
+    /**
+     * {@return the velocity of this entity along the x axis, in blocks per tick}
+     *
+     * <p>The client of a player moves it: the velocity of a player is its last move, as its client
+     * told it. An entity the server does not move has none.</p>
+     *
+     * @since 0.1.0
+     */
+    double velocityX();
+
+    /**
+     * {@return the velocity of this entity along the y axis, in blocks per tick}, upwards when
+     * positive
+     *
+     * @see #velocityX()
+     * @since 0.1.0
+     */
+    double velocityY();
+
+    /**
+     * {@return the velocity of this entity along the z axis, in blocks per tick}
+     *
+     * @see #velocityX()
+     * @since 0.1.0
+     */
+    double velocityZ();
+
+    /**
+     * Gives this entity a velocity, which it then follows as when it moves by itself. The client of a
+     * player takes it over: {@code setVelocity(0, 0, 0)} stops a player falling, right after a
+     * teleport for instance. An entity the server does not move keeps still. Change it from the thread
+     * owning the entity.
+     *
+     * @param x the velocity along the x axis, in blocks per tick
+     * @param y the velocity along the y axis, in blocks per tick, upwards when positive
+     * @param z the velocity along the z axis, in blocks per tick
+     * @throws IllegalArgumentException if a component is not finite
+     * @since 0.1.0
+     */
+    void setVelocity(double x, double y, double z);
 
     /**
      * {@return how many game ticks this entity still waits before a portal takes it}

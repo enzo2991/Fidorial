@@ -35,6 +35,14 @@ configurations.implementation {
 repositories {
     maven("https://repo.faststats.dev/releases")
     maven("https://repo.lucko.me/")
+    // This is temporary, just until Spark publishes to the main repository.
+    maven("https://repo.euphyllia.moe/repository/maven-snapshots/") {
+        name = "euphylliaSnapshots"
+        mavenContent {
+            snapshotsOnly()
+            includeModule("me.lucko", "spark-common")
+        }
+    }
 }
 
 dependencies {
@@ -47,7 +55,9 @@ dependencies {
     implementation(libs.faststats.core)
     implementation(libs.jline.ffm)
     implementation(libs.jline.reader)
-    implementation(libs.logback.classic)
+    implementation(libs.log4j.core)
+    implementation(libs.pearl.console.log4j)
+    runtimeOnly(libs.log4j.slf4j2.impl)
     implementation(libs.bundles.netty)
     implementation(libs.classgraph)
     implementation(projects.fidorialAuth)

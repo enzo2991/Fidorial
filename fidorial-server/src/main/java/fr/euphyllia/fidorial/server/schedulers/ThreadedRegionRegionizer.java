@@ -11,6 +11,7 @@ import ca.spottedleaf.concurrentutil.numa.OSNuma;
 import ca.spottedleaf.concurrentutil.scheduler.SchedulableTick;
 import ca.spottedleaf.concurrentutil.scheduler.StealingScheduledThreadPool;
 import ca.spottedleaf.concurrentutil.util.Priority;
+import com.google.common.base.Preconditions;
 import fr.euphyllia.fidorial.server.network.connection.OutboundFlusher;
 import fr.euphyllia.fidorial.server.schedulers.tick.TickChange;
 import fr.euphyllia.fidorial.server.schedulers.tick.TickSettings;
@@ -18,6 +19,7 @@ import fr.euphyllia.fidorial.server.schedulers.tick.TickState;
 import fr.fidorial.scheduler.RegionTickHandler;
 import fr.fidorial.scheduler.RegionTps;
 import fr.fidorial.scheduler.RegionizedScheduler;
+import fr.fidorial.scheduler.ScheduledTask;
 import fr.fidorial.world.ChunkPos;
 import it.unimi.dsi.fastutil.ints.Int2IntMap;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
@@ -34,6 +36,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -43,6 +46,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 /**
  * Ticks the worlds on a pool of threads, in regions that follow what is loaded.
@@ -238,6 +242,18 @@ public final class ThreadedRegionRegionizer implements RegionizedScheduler {
     @Override
     public boolean executeDelayed(final Key worldName, final ChunkPos pos, final Runnable task, final long delayTicks) {
         return enqueue(worldName, pos, task, Math.max(0L, delayTicks));
+    }
+
+    /// {@inheritDoc}
+    ///
+    /// Run a first time after its delay, the task is queued back a period after each run, counted
+    /// from the tick it was due, until it is cancelled.
+    @Override
+    public Optional<ScheduledTask> executeRepeating(final Key worldName, final ChunkPos pos, final Consumer<ScheduledTask> task,
+                                                    final long delayTicks, final long periodTicks) {
+        final RepeatingTask repeating = new RepeatingTask(task, () -> {
+        }, delayTicks, periodTicks);
+        return enqueue(worldName, pos, repeating, repeating.delayTicks()) ? Optional.of(repeating) : Optional.empty();
     }
 
     @Override
@@ -480,6 +496,13 @@ public final class ThreadedRegionRegionizer implements RegionizedScheduler {
         }
         final Section section = world.sections.get(sectionKey(sectionX, sectionZ));
         return section != null && section.region != null && section.region == regionAt(worldName, chunk);
+    }
+
+    @Override
+    public Optional<RegionTps> tpsAt(final Key worldName, final ChunkPos pos) {
+        Preconditions.checkArgument(worldName != null, "The world must not be null");
+        Preconditions.checkArgument(pos != null, "The chunk must not be null");
+        return Optional.ofNullable(snapshotAt(worldName, pos));
     }
 
     @Override
@@ -1326,6 +1349,11 @@ public final class ThreadedRegionRegionizer implements RegionizedScheduler {
                     due.task().run();
                 } catch (final Throwable ex) {
                     LOGGER.error("Error in a task of {} in {}", section, this, ex);
+                }
+                if (due.task() instanceof final RepeatingTask repeating && !repeating.isCancelled()) {
+                    // counted from the tick it was due, but never run twice in one tick to catch up
+                    final long next = Math.max(due.executeAtTick() + repeating.periodTicks(), currentTick + 1);
+                    section.delayed.add(new ScheduledDelayedTask(repeating, next, section.sequence.getAndIncrement()));
                 }
             }
         }

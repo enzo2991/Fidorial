@@ -17,6 +17,9 @@ import fr.euphyllia.fidorial.server.entity.AbstractEntity;
 import fr.euphyllia.fidorial.server.entity.mob.AbstractMob;
 import fr.euphyllia.fidorial.server.entity.player.ServerPlayer;
 import fr.euphyllia.fidorial.server.events.block.BlockBreakEventImpl;
+import fr.euphyllia.fidorial.server.events.player.PlayerInteractBlockEventImpl;
+import fr.euphyllia.fidorial.server.events.player.PlayerInteractEntityEventImpl;
+import fr.euphyllia.fidorial.server.events.player.PlayerTeleportEventImpl;
 import fr.euphyllia.fidorial.server.inventory.ContainerMenu;
 import fr.euphyllia.fidorial.server.inventory.CrafterMenu;
 import fr.euphyllia.fidorial.server.inventory.PlayerInventories;
@@ -100,6 +103,7 @@ import fr.euphyllia.fidorial.server.world.gamerule.FidorialGameRules;
 import fr.fidorial.dialog.DialogResponse;
 import fr.fidorial.entity.GameMode;
 import fr.fidorial.entity.RespawnPoint;
+import fr.fidorial.entity.TeleportCause;
 import fr.fidorial.entity.player.PlayerAbilities;
 import fr.fidorial.entity.player.PlayerInput;
 import fr.fidorial.entity.player.profile.PlayerProfile;
@@ -109,6 +113,8 @@ import fr.fidorial.event.player.PlayerChatEvent;
 import fr.fidorial.event.player.PlayerDialogActionEvent;
 import fr.fidorial.event.player.PlayerDropItemEvent;
 import fr.fidorial.event.player.PlayerInputEvent;
+import fr.fidorial.event.player.PlayerInteractBlockEvent;
+import fr.fidorial.event.player.PlayerInteractEntityEvent;
 import fr.fidorial.event.player.PlayerItemHeldEvent;
 import fr.fidorial.event.player.PlayerJoinEvent;
 import fr.fidorial.event.player.PlayerMoveEvent;
@@ -117,6 +123,7 @@ import fr.fidorial.event.player.PlayerRespawnEvent;
 import fr.fidorial.event.player.PlayerSignedChatEvent;
 import fr.fidorial.event.player.PlayerSwapHandItemsEvent;
 import fr.fidorial.event.player.PlayerSwingEvent;
+import fr.fidorial.event.player.PlayerTeleportEvent;
 import fr.fidorial.event.player.PlayerUseItemEvent;
 import fr.fidorial.event.server.GameRuleChangeEvent;
 import fr.fidorial.gamerule.GameRuleDefinition;
@@ -786,13 +793,17 @@ public final class PlayPacketHandler implements PlayPacketListener {
             acting.updateInventory();
             return;
         }
+        final BlockFace clickedFace = BlockFace.byId(packet.face());
+        final int slot = packet.hand() == 0 ? acting.selectedSlot() : PlayerInventory.OFF_HAND;
+        if (!interactionAllowed(acting, world, clicked, clickedFace, packet.hand() == 0, slot)) {
+            acting.updateInventory();
+            return;
+        }
         if (interactWithBlock(acting, world, clicked)
                 || (packet.hand() == 0 && server.maps().useMapOn(acting, clicked))
                 || !acting.buildingAllowed()) {
             return;
         }
-        final BlockFace clickedFace = BlockFace.byId(packet.face());
-        final int slot = packet.hand() == 0 ? acting.selectedSlot() : PlayerInventory.OFF_HAND;
         final FarmingWorld farming = server.worlds().farming().world(world);
         if (farming.useItem(acting, slot, clicked, clickedFace)
                 || server.worlds().portals().useItem(acting, slot, clicked, clickedFace)) {
@@ -805,6 +816,27 @@ public final class PlayPacketHandler implements PlayPacketListener {
         final BlockPosition target = placing == null ? null : placementTarget(world, clicked, clickedFace, placing);
         placeHeld(packet, acting, world, slot, clickedFace,
                 target != null && owns(world, target) && world.worldBorder().contains(target) ? target : null);
+    }
+
+    /**
+     * Asks the plugins whether a click on a block may go on, before the block is used, the item used
+     * on it or a block placed against it.
+     *
+     * @return {@code false} when a listener cancelled the click
+     */
+    private boolean interactionAllowed(final ServerPlayer acting, final ServerWorld world, final BlockPosition clicked,
+                                       final BlockFace face, final boolean mainHand, final int slot) {
+        final BlockState state;
+        try {
+            state = world.getBlock(clicked.blockX(), clicked.blockY(), clicked.blockZ());
+        } catch (final IOException e) {
+            LOGGER.debug("Unable to read the block at {} clicked by {}", clicked, acting.name(), e);
+            return false;
+        }
+        final PlayerInteractBlockEvent event = server.events().post(new PlayerInteractBlockEventImpl(acting, world, clicked,
+                state.data(), face, mainHand ? EquipmentSlotGroup.MAIN_HAND : EquipmentSlotGroup.OFF_HAND,
+                acting.inventory().get(slot)));
+        return !event.isCancelled();
     }
 
     private static boolean owns(final ServerWorld world, final BlockPosition position) {
@@ -1442,17 +1474,38 @@ public final class PlayPacketHandler implements PlayPacketListener {
         sendTeleport(moving, at);
     }
 
-    public CompletableFuture<Boolean> teleport(final Location location) {
+    /**
+     * Teleports the player, on its thread.
+     *
+     * @param location the destination position and orientation
+     * @param cause    what teleports the player, {@code null} for the server moving it by itself, which
+     *                 fires no {@link PlayerTeleportEvent}
+     * @return a future completing with {@code true} if the teleport happened, {@code false} otherwise
+     */
+    public CompletableFuture<Boolean> teleport(final Location location, final @Nullable TeleportCause cause) {
         final ServerPlayer teleporting = playerOrThrow();
-        final ServerWorld target = ((ServerWorld) location.world());
         final CompletableFuture<Boolean> result = new CompletableFuture<>();
 
         final boolean scheduled = teleporting.execute(() -> {
+            Location destination = location;
+            if (cause != null) {
+                final PlayerTeleportEvent event = server.events()
+                        .post(new PlayerTeleportEventImpl(teleporting, teleporting.location(), location, cause));
+                if (event.isCancelled() || teleporting.isRemoved()) {
+                    result.complete(false);
+                    return;
+                }
+                destination = event.to();
+            }
+            if (!(destination.world() instanceof final ServerWorld target)) {
+                result.complete(false);
+                return;
+            }
             final ServerWorld from = ((ServerWorld) teleporting.world());
             if (from.equals(target)) {
-                teleportWithinWorld(target, location, result);
+                teleportWithinWorld(target, destination, result);
             } else {
-                teleportCrossWorld(from, target, location, result);
+                teleportCrossWorld(from, target, destination, result);
             }
         }, () -> result.complete(false));
         if (!scheduled) {
@@ -1579,27 +1632,36 @@ public final class PlayPacketHandler implements PlayPacketListener {
                 return;
             }
             final AbstractEntity target = serverWorld().entityManager().byId(packet.entityId());
-            if (!(target instanceof final AbstractMob mob) || mob.isRemoved()) {
+            if (target == null || target.isRemoved() || target == player) {
                 LOGGER.debug("{} interacts with the entity {} which does not exist or no longer exists.", player.name(), packet.entityId());
                 return;
             }
-            if (!withinInteractionReach(player, mob)) {
+            if (!withinInteractionReach(player, target)) {
                 LOGGER.debug("{} interacts with the entity {} out of reach.", player.name(), packet.entityId());
                 return;
             }
-            if (mob.onInteract(player, packet.isOffHand() ? EquipmentSlotGroup.OFF_HAND : EquipmentSlotGroup.MAIN_HAND)) {
+            final EquipmentSlotGroup hand = packet.isOffHand() ? EquipmentSlotGroup.OFF_HAND : EquipmentSlotGroup.MAIN_HAND;
+            final PositionData.VelocityVec3D point = packet.relativePosition();
+            final PlayerInteractEntityEvent event = server.events().post(new PlayerInteractEntityEventImpl(player, target,
+                    Position.fine(point.x(), point.y(), point.z()), hand,
+                    player.inventory().get(packet.isOffHand() ? PlayerInventory.OFF_HAND : player.selectedSlot())));
+            if (event.isCancelled()) {
+                player.updateInventory();
+                return;
+            }
+            if (target instanceof final AbstractMob mob && mob.onInteract(player, hand)) {
                 server.debug().gameEvents().emit(target.world(), GameEventKeys.ENTITY_INTERACT, target.location());
             }
         });
     }
 
-    private static boolean withinInteractionReach(final ServerPlayer player, final AbstractMob mob) {
+    private static boolean withinInteractionReach(final ServerPlayer player, final AbstractEntity target) {
         final boolean creative = player.gameMode() == GameMode.CREATIVE;
         final double reach = player.attributeValue(AttributeKeys.ENTITY_INTERACTION_RANGE)
                 + (creative ? INTERACT_CREATIVE_REACH_BONUS : 0.0) + INTERACT_REACH_TOLERANCE;
         final Location from = player.location();
         final double distance = Hitboxes.distanceTo(
-                Hitboxes.box(mob, 0.0), from.x(), from.y() + player.eyeHeight(), from.z());
+                Hitboxes.box(target, 0.0), from.x(), from.y() + player.eyeHeight(), from.z());
         return distance <= reach;
     }
 
